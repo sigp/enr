@@ -1120,7 +1120,9 @@ impl<K: EnrKey> Encodable for Enr<K> {
 
 impl<K: EnrKey> Decodable for Enr<K> {
     fn decode(buf: &mut &[u8]) -> Result<Self, DecoderError> {
-        if buf.len() > MAX_ENR_SIZE {
+        // Only the record itself is limited: `buf` may hold more data after it, such as the
+        // next records of an RLP list.
+        if Header::decode(&mut &buf[..])?.length_with_payload() > MAX_ENR_SIZE {
             return Err(DecoderError::Custom("enr exceeds max size"));
         }
 
@@ -2109,6 +2111,37 @@ mod tests {
             DefaultEnr::decode(&mut encoded.as_ref()).unwrap_err(),
             DecoderError::Custom("enr exceeds max size")
         )
+    }
+
+    /// The size limit applies to the record being decoded, not to whatever follows it in the
+    /// buffer, so a list of records larger than `MAX_ENR_SIZE` in total still decodes.
+    #[cfg(feature = "k256")]
+    #[test]
+    fn test_decode_list_of_records_larger_than_max_size() {
+        let records: Vec<DefaultEnr> = (0..3)
+            .map(|i| {
+                let key = k256::ecdsa::SigningKey::generate_from_rng(&mut rand::rng());
+                Enr::builder()
+                    .ip4(Ipv4Addr::new(127, 0, 0, 1))
+                    .udp4(9000 + i)
+                    .build(&key)
+                    .unwrap()
+            })
+            .collect();
+        assert!(records.iter().all(|record| record.size() <= MAX_ENR_SIZE));
+
+        let encoded = alloy_rlp::encode(&records);
+        assert!(encoded.len() > MAX_ENR_SIZE);
+
+        let decoded = Vec::<DefaultEnr>::decode(&mut encoded.as_slice()).unwrap();
+        assert_eq!(decoded, records);
+
+        // A record followed by more data than `MAX_ENR_SIZE` decodes too.
+        let mut buf = alloy_rlp::encode(&records[0]);
+        buf.extend_from_slice(&[0u8; MAX_ENR_SIZE]);
+        let mut slice = buf.as_slice();
+        assert_eq!(DefaultEnr::decode(&mut slice).unwrap(), records[0]);
+        assert_eq!(slice.len(), MAX_ENR_SIZE);
     }
 
     /// Tests [`Enr::set_seq`] in both a failure and success case.
