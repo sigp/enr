@@ -1270,10 +1270,14 @@ fn check_spec_reserved_keys(key: &[u8], mut value: &[u8]) -> Result<(), Error> {
             Ipv6Addr::decode(&mut value)?;
         }
         b"secp256k1" => {
-            #[cfg(all(feature = "k256", not(feature = "rust-secp256k1")))]
-            <Enr<k256::ecdsa::SigningKey>>::decode(&mut value)?;
-            #[cfg(feature = "rust-secp256k1")]
-            <Enr<secp256k1::SecretKey>>::decode(&mut value)?;
+            #[cfg(any(feature = "k256", feature = "rust-secp256k1"))]
+            {
+                let pubkey_bytes = Bytes::decode(&mut value)?;
+                #[cfg(all(feature = "k256", not(feature = "rust-secp256k1")))]
+                <k256::ecdsa::SigningKey as EnrKeyUnambiguous>::decode_public(&pubkey_bytes)?;
+                #[cfg(feature = "rust-secp256k1")]
+                <secp256k1::SecretKey as EnrKeyUnambiguous>::decode_public(&pubkey_bytes)?;
+            }
         }
         _ => return Ok(()),
     };
@@ -2230,4 +2234,18 @@ mod tests {
         // Expect this to be able to be decoded
         let _decoded: DefaultEnr = COMMON_VALID_ENR.parse().unwrap();
     }
+    #[test]
+    fn test_set_public_key_secp256k1() {
+        let mut rng = rand::rng();
+        let initial_key = k256::ecdsa::SigningKey::generate_from_rng(&mut rng);
+        let new_key = k256::ecdsa::SigningKey::generate_from_rng(&mut rng);
+
+        let mut enr = Enr::empty(&initial_key).unwrap();
+        enr.set_public_key(&new_key.public(), &new_key).unwrap();
+
+        assert_eq!(enr.public_key().encode(), new_key.public().encode());
+        assert_eq!(enr.node_id(), NodeId::from(new_key.public()));
+        assert!(enr.verify());
+    }
+
 }
