@@ -557,6 +557,24 @@ impl<K: EnrKey> Enr<K> {
         enr_key: &K,
     ) -> Result<Option<Bytes>, Error> {
         check_spec_reserved_keys(key.as_ref(), &value)?;
+        // The value must be exactly one RLP item, the same way `Builder::build`
+        // and the decoder require it. Otherwise a later `get` of this key panics
+        // and the record can no longer be decoded.
+        let first = *value
+            .first()
+            .ok_or(Error::InvalidRlpData(alloy_rlp::Error::InputTooShort))?;
+        let mut value_ref = value.as_ref();
+        let header = Header::decode(&mut value_ref)?;
+        // A single byte below 0x80 is its own RLP item and is not advanced by
+        // `Header::decode`; every other item is header plus payload.
+        let item_length = if first <= 0x7f {
+            1
+        } else {
+            value.len() - value_ref.len() + header.payload_length
+        };
+        if item_length != value.len() {
+            return Err(Error::InvalidRlpData(alloy_rlp::Error::UnexpectedLength));
+        }
         let raw_key = key.as_ref().to_vec();
         let previous_value = self.content.insert(raw_key.clone(), value);
         // add the new public key
@@ -2229,5 +2247,38 @@ mod tests {
 
         // Expect this to be able to be decoded
         let _decoded: DefaultEnr = COMMON_VALID_ENR.parse().unwrap();
+    }
+
+    #[test]
+    fn test_insert_raw_rlp_requires_single_rlp_item() {
+        let key = k256::ecdsa::SigningKey::generate_from_rng(&mut rand::rng());
+        let mut enr: DefaultEnr = Enr::builder().build(&key).unwrap();
+
+        // An empty value is not an RLP item.
+        assert!(matches!(
+            enr.insert_raw_rlp(b"foo", Bytes::new(), &key),
+            Err(Error::InvalidRlpData(_))
+        ));
+        // Two RLP items are also rejected.
+        assert!(matches!(
+            enr.insert_raw_rlp(b"foo", Bytes::from_static(&[0x01, 0x02]), &key),
+            Err(Error::InvalidRlpData(_))
+        ));
+        // A truncated list is rejected.
+        assert!(matches!(
+            enr.insert_raw_rlp(b"foo", Bytes::from_static(&[0xc2, 0x01]), &key),
+            Err(Error::InvalidRlpData(_))
+        ));
+        // A valid single RLP item is accepted and the record stays decodable.
+        let previous = enr
+            .insert_raw_rlp(b"foo", Bytes::from_static(&[0x83, b'f', b'o', b'o']), &key)
+            .unwrap();
+        assert!(previous.is_none());
+        assert_eq!(
+            enr.get_raw_rlp(b"foo"),
+            Some(&[0x83, b'f', b'o', b'o'][..])
+        );
+        let decoded: DefaultEnr = Enr::from_str(&enr.to_base64()).unwrap();
+        assert_eq!(decoded.get_raw_rlp(b"foo"), enr.get_raw_rlp(b"foo"));
     }
 }
