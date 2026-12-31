@@ -864,30 +864,23 @@ impl<K: EnrKey> Enr<K> {
             removed.push(new_enr.content.remove(key.as_ref()));
         }
 
-        // add the new public key
+        let mut inserted = Vec::new();
+        for (key, value) in insert_key_values {
+            let mut out = BytesMut::new();
+            value.encode(&mut out);
+            let value = out.freeze();
+            check_spec_reserved_keys(key.as_ref(), &value)?;
+
+            inserted.push(new_enr.content.insert(key.as_ref().to_vec(), value));
+        }
+
+        // add the new public key, after the inserted values so that they can't replace it
         let public_key = enr_key.public();
         let mut pubkey = BytesMut::new();
         public_key.encode().as_ref().encode(&mut pubkey);
         new_enr
             .content
             .insert(public_key.enr_key(), pubkey.freeze());
-
-        let mut inserted = Vec::new();
-        for (key, value) in insert_key_values {
-            // currently only support "v4" identity schemes
-            if key.as_ref() == ID_ENR_KEY && value != ENR_VERSION {
-                return Err(Error::UnsupportedIdentityScheme);
-            }
-            let mut out = BytesMut::new();
-            value.encode(&mut out);
-            let value = out.freeze();
-            // Prevent inserting invalid RLP integers
-            if is_keyof_u16(key.as_ref()) {
-                u16::decode(&mut value.as_ref())?;
-            }
-
-            inserted.push(new_enr.content.insert(key.as_ref().to_vec(), value));
-        }
 
         // increment the sequence number
         new_enr.seq = new_enr
@@ -1246,10 +1239,6 @@ pub(crate) fn digest(b: &[u8]) -> [u8; 32] {
     let mut output = [0_u8; 32];
     output.copy_from_slice(&Keccak256::digest(b));
     output
-}
-
-const fn is_keyof_u16(key: &[u8]) -> bool {
-    matches!(key, TCP_ENR_KEY | TCP6_ENR_KEY | UDP_ENR_KEY | UDP6_ENR_KEY)
 }
 
 fn check_spec_reserved_keys(key: &[u8], mut value: &[u8]) -> Result<(), Error> {
@@ -1941,6 +1930,34 @@ mod tests {
 
         // Compare the encoding as the key itself can be different
         assert_eq!(enr.public_key().encode(), key.public().encode());
+    }
+
+    #[test]
+    fn test_remove_insert_checks_reserved_keys() {
+        let key = k256::ecdsa::SigningKey::generate_from_rng(&mut rand::rng());
+        let mut enr = Enr::builder().tcp4(30303).build(&key).unwrap();
+        let original = enr.clone();
+
+        let invalid: [(&[u8], &[u8]); 4] = [
+            (b"secp256k1", b"junk"),
+            (IP_ENR_KEY, &[1, 2, 3]),
+            (IP6_ENR_KEY, &[1, 2, 3]),
+            (b"id", b"v5"),
+        ];
+        for pair in invalid {
+            let res = enr.remove_insert(std::iter::empty::<&[u8]>(), [pair].into_iter(), &key);
+            assert!(res.is_err());
+            assert_eq!(enr, original);
+        }
+
+        enr.remove_insert(
+            std::iter::empty::<&[u8]>(),
+            [(IP_ENR_KEY, [127, 0, 0, 1].as_slice())].into_iter(),
+            &key,
+        )
+        .unwrap();
+        assert_eq!(enr.ip4(), Some(Ipv4Addr::LOCALHOST));
+        assert!(enr.verify());
     }
 
     /// | n     | `Rlp::encode(n.to_be_bytes())` | `Rlp::encode::<u16>(n)` |
